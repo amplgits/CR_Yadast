@@ -1632,12 +1632,18 @@ const DATA = {
   },
 
     khataNumberCounts: function () {
+    // Keyed by khataNumber + village, matching the backend's definition of
+    // "shared": the same khata number appearing more than once WITHIN THE
+    // SAME VILLAGE (land split across blocks). Two different villages that
+    // happen to reuse the same khata number are unrelated RTs, not shared.
     if (DATA._khNumCache && DATA._khNumCacheSrc === STATE.khatas) return DATA._khNumCache;
     const counts = {};
     DATA.khataList().forEach(function (k) {
       const num = String(k.khataNumber || "").trim();
       if (!num) return;
-      counts[num] = (counts[num] || 0) + 1;
+      const village = String((k.location || {}).village || "").trim().toLowerCase();
+      const key = num + "||" + village;
+      counts[key] = (counts[key] || 0) + 1;
     });
     DATA._khNumCache = counts;
     DATA._khNumCacheSrc = STATE.khatas;
@@ -1646,7 +1652,9 @@ const DATA = {
 
   isKhataShared: function (k) {
     const counts = DATA.khataNumberCounts();
-    return (counts[String(k.khataNumber || "").trim()] || 0) > 1;
+    const num = String(k.khataNumber || "").trim();
+    const village = String((k.location || {}).village || "").trim().toLowerCase();
+    return (counts[num + "||" + village] || 0) > 1;
   },
 
   blockKPIs: function () { return STATE.stats || {}; },
@@ -2966,18 +2974,24 @@ const EnlistModal = {
     // never cross a village boundary, only a block boundary within the same village.
     const enlistedIds = {};
     const enlistedKeys = {};          // "khataNumber||village" (village-scoped)
-    const enlistedNumbersLegacy = {}; // bare khataNumber, for old entries with no khataId to resolve village from
+    const enlistedNumbersLegacy = {}; // bare khataNumber, ONLY when village truly can't be resolved
     Object.keys(STATE.phaseKhatas).forEach(function (pkId) {
       const pk = STATE.phaseKhatas[pkId];
       const group = Array.isArray(pk.khataIds) && pk.khataIds.length ? pk.khataIds : [pk.khataId];
+      let resolvedAny = false;
       group.forEach(function (kid) {
         enlistedIds[kid] = true;
         const kk = STATE.khatas[kid];
         const n = kk ? String(kk.khataNumber || "").trim() : "";
         const vil = kk ? String((kk.location || {}).village || "").trim() : "";
-        if (n) enlistedKeys[n + "||" + vil] = true;
+        if (n) { enlistedKeys[n + "||" + vil] = true; resolvedAny = true; }
       });
-      if (pk.khataNumber) enlistedNumbersLegacy[String(pk.khataNumber).trim()] = true;
+      // Every normal phaseKhata entry carries a khataNumber field, so this
+      // must NOT fire just because pk.khataNumber exists (that blocked
+      // every village's copy of that number, which is the Khata-20 bug) -
+      // only fire it when the khata record(s) genuinely couldn't be
+      // resolved at all (e.g. the underlying khata was deleted).
+      if (!resolvedAny && pk.khataNumber) enlistedNumbersLegacy[String(pk.khataNumber).trim()] = true;
     });
 
     const byKey = {};
