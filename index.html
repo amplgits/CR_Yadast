@@ -906,6 +906,38 @@ function noticeDocList(pk) {
     .sort(function (a, b) { return (a.uploadedAt || 0) - (b.uploadedAt || 0); });
 }
 
+function noticeDocList(pk) {
+  const map = (pk && pk.noticeDocuments) || {};
+  return Object.keys(map).map(function (id) { return Object.assign({ id: id }, map[id]); })
+    .sort(function (a, b) { return (a.uploadedAt || 0) - (b.uploadedAt || 0); });
+}
+
+/* Keeps pk.noticeServedByType/documentsVerifiedByType/compensationReceivedByType
+   (the old per-type rollups that dashboards/reports/stage-labels still read)
+   in sync, locally, right after an individual notice's own served/verified/
+   received field changes - mirrors recomputeNoticeTypeRollups_ on the server. */
+function recomputeTypeRollupLocal_(pk, noticeType) {
+  const docs = noticeDocList(pk).filter(function (n) { return n.noticeType === noticeType; });
+  if (!docs.length) return;
+  function rollup(doneKey, atKey, byKey) {
+    const all = docs.every(function (d) { return !!d[doneKey]; });
+    const ats = docs.map(function (d) { return d[atKey]; }).filter(Boolean);
+    return { done: all, at: all && ats.length ? Math.max.apply(null, ats) : null, by: all ? (docs[docs.length - 1][byKey] || null) : null };
+  }
+  const served = rollup("served", "servedAt", "servedBy");
+  pk.noticeServedByType = pk.noticeServedByType || {};
+  pk.noticeServedByType[noticeType] = { served: served.done, servedAt: served.at, servedBy: served.by, remarks: null };
+
+  const verified = rollup("verified", "verifiedAt", "verifiedBy");
+  const lastRemarks = docs.map(function (d) { return d.verifyRemarks; }).filter(Boolean).pop() || null;
+  pk.documentsVerifiedByType = pk.documentsVerifiedByType || {};
+  pk.documentsVerifiedByType[noticeType] = { verified: verified.done, verifiedAt: verified.at, verifiedBy: verified.by, remarks: lastRemarks };
+
+  const received = rollup("received", "receivedAt", "receivedBy");
+  pk.compensationReceivedByType = pk.compensationReceivedByType || {};
+  pk.compensationReceivedByType[noticeType] = { received: received.done, receivedAt: received.at, receivedBy: received.by };
+}
+
 /* Given a per-type object (e.g. pk.noticeServedByType) and the list of
    notice types actually present on this khata, returns the LATEST
    timestamp among types that have reached that milestone - that's
@@ -3140,66 +3172,62 @@ const PKModal = {
     return html + '</div>';
   },
 
-  noticeCheckboxesHtml: function (v) {
-    if (!v.noticeTypesPresent.length) {
-      return '<div class="text-sm text-mute mb-16">Upload at least one Land, Structure or Tree notice above to enable the &ldquo;served&rdquo; checkbox(es).</div>';
+  noticeColumnsHtml: function (noticeList, docsCollected) {
+    const checkable = noticeList.filter(function (n) { return NOTICE_CHECKBOX_TYPES.indexOf(n.noticeType) !== -1; });
+    if (!checkable.length) {
+      return '<div class="text-sm text-mute mb-16">Upload at least one Land, Structure or Tree notice above to enable the &ldquo;served&rdquo;, &ldquo;verified&rdquo; and &ldquo;compensation received&rdquo; checkboxes.</div>';
     }
     const TYPE_COLOR = { Land: "#4338CA", Structure: "#B45309", Tree: "#047857" };
-    return v.noticeTypesPresent.map(function (type) {
-      const entry = v.noticeServedByType[type] || {};
-      const served = !!entry.served;
-      const disabled = !CAN.fullControl();
-      const dot = '<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:' + (served ? TYPE_COLOR[type] : "var(--border-strong)") + ';margin-right:8px;flex-shrink:0;"></span>';
-      return '<div class="check-row">' + dot +
-        '<input type="checkbox" data-notice-served-type="' + type + '"' + (served ? " checked" : "") + (disabled ? " disabled" : "") + '>' +
-        '<label>' + type + ' notice served' + (!CAN.fullControl() ? '<span class="hint">Only a Verifier or Admin can toggle this</span>' : '') + '</label></div>' +
-        (served ? '<div class="text-sm text-mute" style="margin:-8px 0 14px 29px;">Marked served on <b>' + fmtDMY(entry.servedAt) + '</b></div>' : '');
-    }).join("");
-  },
+    const byType = {};
+    checkable.forEach(function (n) { (byType[n.noticeType] = byType[n.noticeType] || []).push(n); });
+    const ordered = [];
+    NOTICE_CHECKBOX_TYPES.forEach(function (t) { (byType[t] || []).forEach(function (n) { ordered.push(n); }); });
 
-    documentsVerifiedCheckboxesHtml: function (v) {
-    if (!v.noticeTypesPresent.length) {
-      return '<div class="text-sm text-mute mb-16">Upload a notice document above first.</div>';
-    }
-    const TYPE_COLOR = { Land: "#4338CA", Structure: "#B45309", Tree: "#047857" };
-    return v.noticeTypesPresent.map(function (type) {
-      const entry = v.documentsVerifiedByType[type] || {};
-      const verified = !!entry.verified;
-      const noticeOk = !!(v.noticeServedByType[type] && v.noticeServedByType[type].served);
-      const disabled = !CAN.fullControl() || (!noticeOk && !verified);
-      const dot = '<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:' + (verified ? TYPE_COLOR[type] : "var(--border-strong)") + ';margin-right:8px;flex-shrink:0;"></span>';
-      const hint = (!noticeOk && !verified)
-        ? '<span class="hint">Needs ' + type + ' notice served first</span>'
+    const cols = ordered.map(function (n) {
+      const color = TYPE_COLOR[n.noticeType] || "#4338CA";
+      const siblings = byType[n.noticeType];
+      const idx = siblings.indexOf(n) + 1;
+
+      const served = !!n.served;
+      const servedDisabled = !CAN.fullControl();
+
+      const verified = !!n.verified;
+      const verDisabled = !CAN.fullControl() || (!served && !verified);
+      const verHint = (!served && !verified)
+        ? '<span class="hint">Needs this notice served first</span>'
         : (!CAN.fullControl()
             ? '<span class="hint">Only a Verifier or Admin can toggle this</span>'
-            : (!v.docsCollected && !verified ? '<span class="hint">No documents uploaded - remarks required</span>' : ''));
-      return '<div class="check-row">' + dot +
-        '<input type="checkbox" data-doc-verified-type="' + type + '"' + (verified ? " checked" : "") + (disabled ? " disabled" : "") + '>' +
-        '<label>' + type + ' documents verified' + hint + '</label></div>' +
-        (verified ? '<div class="text-sm text-mute" style="margin:-8px 0 8px 29px;">Verified on <b>' + fmtDMY(entry.verifiedAt) + '</b></div>' : '') +
-        '<div class="field" style="margin:0 0 14px 29px;"><label>' + type + ' verification remarks</label><textarea rows="2" data-doc-remarks-type="' + type + '" placeholder="Remarks for ' + type + ' documents (required if none uploaded)"' + (disabled ? " disabled" : "") + '>' + escapeHtml(entry.remarks || "") + '</textarea></div>';
-    }).join("");
-  },
+            : (!docsCollected && !verified ? '<span class="hint">No documents uploaded - remarks required</span>' : ''));
 
-  compensationCheckboxesHtml: function (v) {
-    if (!v.noticeTypesPresent.length) {
-      return '<div class="text-sm text-mute mb-16">No notice types uploaded yet.</div>';
-    }
-    const TYPE_COLOR = { Land: "#4338CA", Structure: "#B45309", Tree: "#047857" };
-    return v.noticeTypesPresent.map(function (type) {
-      const entry = v.compensationReceivedByType[type] || {};
-      const received = !!entry.received;
-      const verifiedOk = !!(v.documentsVerifiedByType[type] && v.documentsVerifiedByType[type].verified);
-      const disabled = !CAN.fullControl() || (!verifiedOk && !received);
-      const dot = '<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:' + (received ? TYPE_COLOR[type] : "var(--border-strong)") + ';margin-right:8px;flex-shrink:0;"></span>';
-      const hint = (!verifiedOk && !received)
-        ? '<span class="hint">Needs ' + type + ' documents verified first</span>'
+      const received = !!n.received;
+      const compDisabled = !CAN.fullControl() || (!verified && !received);
+      const compHint = (!verified && !received)
+        ? '<span class="hint">Needs this notice verified first</span>'
         : (!CAN.fullControl() ? '<span class="hint">Only a Verifier or Admin can toggle this</span>' : '');
-      return '<div class="check-row">' + dot +
-        '<input type="checkbox" data-comp-received-type="' + type + '"' + (received ? " checked" : "") + (disabled ? " disabled" : "") + '>' +
-        '<label>' + type + ' compensation received' + hint + '</label></div>' +
-        (received ? '<div class="text-sm text-mute" style="margin:-8px 0 14px 29px;">Received on <b>' + fmtDMY(entry.receivedAt) + '</b></div>' : '');
+
+      return '<div style="flex:1;min-width:230px;border:1px solid var(--border);border-radius:12px;padding:12px;">' +
+        '<div style="margin-bottom:10px;">' +
+        '<div class="text-sm" style="font-weight:700;color:' + color + ';text-transform:uppercase;letter-spacing:.3px;">' + n.noticeType + (siblings.length > 1 ? ' &middot; notice ' + idx + ' of ' + siblings.length : '') + '</div>' +
+        '<div class="text-sm text-mute" style="word-break:break-all;">' + escapeHtml(n.fileName || "Notice") + '</div></div>' +
+
+        '<div class="check-row">' +
+        '<input type="checkbox" data-notice-served-id="' + n.id + '"' + (served ? " checked" : "") + (servedDisabled ? " disabled" : "") + '>' +
+        '<label>Notice served' + (!CAN.fullControl() ? '<span class="hint">Only a Verifier or Admin can toggle this</span>' : '') + '</label></div>' +
+        (served ? '<div class="text-sm text-mute" style="margin:-8px 0 12px 29px;">Marked served on <b>' + fmtDMY(n.servedAt) + '</b></div>' : '<div style="margin-bottom:12px;"></div>') +
+
+        '<div class="check-row">' +
+        '<input type="checkbox" data-doc-verified-id="' + n.id + '"' + (verified ? " checked" : "") + (verDisabled ? " disabled" : "") + '>' +
+        '<label>Documents verified' + verHint + '</label></div>' +
+        (verified ? '<div class="text-sm text-mute" style="margin:-8px 0 8px 29px;">Verified on <b>' + fmtDMY(n.verifiedAt) + '</b></div>' : '') +
+        '<div class="field" style="margin:0 0 12px 29px;"><label>Verification remarks</label><textarea rows="2" data-doc-remarks-id="' + n.id + '" placeholder="Remarks (required if no documents uploaded)"' + (verDisabled ? " disabled" : "") + '>' + escapeHtml(n.verifyRemarks || "") + '</textarea></div>' +
+
+        '<div class="check-row">' +
+        '<input type="checkbox" data-comp-received-id="' + n.id + '"' + (received ? " checked" : "") + (compDisabled ? " disabled" : "") + '>' +
+        '<label>Compensation received' + compHint + '</label></div>' +
+        (received ? '<div class="text-sm text-mute" style="margin:-8px 0 0 29px;">Received on <b>' + fmtDMY(n.receivedAt) + '</b></div>' : '') +
+        '</div>';
     }).join("");
+    return '<div class="flex gap-12" style="flex-wrap:wrap;align-items:flex-start;margin-bottom:16px;">' + cols + '</div>';
   },
 
   uploadNotice: function (file, noticeType, noticeDate, target) {
@@ -3281,19 +3309,14 @@ const PKModal = {
 
        PKModal.noticeSectionHtml(noticeList) +
 
-      PKModal.noticeCheckboxesHtml(v) +
-
       '<div class="field"><label>Documents collected</label>' +
       '<div class="flex items-center gap-8" style="flex-wrap:wrap;">' +
       '<span class="badge ' + (v.docsCollected ? "badge-green" : "badge-amber") + '">' + (v.docsCollected ? "Collected" : "Pending") + '</span>' +
       '<a href="#/khata/' + khataId + '/documents" id="pkGoDocs" class="btn btn-ghost btn-sm"><i class="icon-folder i"></i>Manage documents</a>' +
       '</div></div>' +
 
-      '<div class="field mb-0"><label>Documents verified</label></div>' +
-      PKModal.documentsVerifiedCheckboxesHtml(v) +
-
-      '<div class="field mb-0 mt-8"><label>Compensation received</label></div>' +
-      PKModal.compensationCheckboxesHtml(v);
+      '<div class="field mb-0"><label>Notice served &middot; Documents verified &middot; Compensation received (per notice)</label></div>' +
+      PKModal.noticeColumnsHtml(noticeList, v.docsCollected);
 
     html += (v.compensationReceived
       ? '<div class="btn-row" style="justify-content:flex-start;margin:4px 0 18px;"><button class="btn btn-primary btn-sm" id="btnDownloadReport"><i class="icon-file-down i"></i>Download Report (PDF)</button></div>'
@@ -3455,103 +3478,116 @@ const PKModal = {
 
     
 
-    $all("[data-notice-served-type]").forEach(function (cb) {
+    $all("[data-notice-served-id]").forEach(function (cb) {
       if (cb.disabled) return;
       cb.addEventListener("change", function () {
         if (!CAN.fullControl()) { cb.checked = !cb.checked; return; }
-        const type = cb.getAttribute("data-notice-served-type");
+        const noticeId = cb.getAttribute("data-notice-served-id");
         const val = cb.checked;
         const pkId = PKModal.currentId;
         const pk = STATE.phaseKhatas[pkId];
-        pk.noticeServedByType = pk.noticeServedByType || {};
-        const prevEntry = pk.noticeServedByType[type];
-        pk.noticeServedByType[type] = { served: val, servedAt: val ? Date.now() : null, servedBy: val ? (STATE.userId || "Public User") : null, remarks: null };
+        const notice = pk.noticeDocuments && pk.noticeDocuments[noticeId];
+        if (!notice) return;
+        const noticeType = notice.noticeType;
+        const prev = Object.assign({}, notice);
+        notice.served = val; notice.servedAt = val ? Date.now() : null; notice.servedBy = val ? (STATE.userId || "Public User") : null;
+        if (!val) { notice.verified = false; notice.verifiedAt = null; notice.verifiedBy = null; notice.verifyRemarks = null; notice.received = false; notice.receivedAt = null; notice.receivedBy = null; }
+        recomputeTypeRollupLocal_(pk, noticeType);
         Router.render(); PKModal.render();
-        showToast(type + (val ? " notice marked as served." : " notice mark removed."), "success");
-        API.post("setNoticeServedByType", { phaseKhataId: pkId, noticeType: type, value: val })
+        showToast(noticeType + " notice " + (val ? "marked as served." : "mark removed."), "success");
+        API.post("setNoticeServedByNotice", { phaseKhataId: pkId, noticeId: noticeId, value: val })
           .then(function () { DATA.refreshQuietly(); })
           .catch(function (err) {
-            pk.noticeServedByType[type] = prevEntry;
+            Object.assign(notice, prev);
+            recomputeTypeRollupLocal_(pk, noticeType);
             Router.render(); PKModal.render();
             showToast(err.message || "Could not update", "error");
           });
       });
     });
 
-    $all("[data-doc-verified-type]").forEach(function (cb) {
+    $all("[data-doc-verified-id]").forEach(function (cb) {
       if (cb.disabled) return;
       cb.addEventListener("change", function () {
         if (!CAN.fullControl()) { cb.checked = !cb.checked; return; }
-        const type = cb.getAttribute("data-doc-verified-type");
+        const noticeId = cb.getAttribute("data-doc-verified-id");
         const val = cb.checked;
         const pkId = PKModal.currentId;
         const pk = STATE.phaseKhatas[pkId];
+        const notice = pk.noticeDocuments && pk.noticeDocuments[noticeId];
+        if (!notice) return;
+        const noticeType = notice.noticeType;
         const view = DATA.pkView(Object.assign({ id: pkId }, pk));
-        const remarksBox = $('[data-doc-remarks-type="' + type + '"]');
+        const remarksBox = $('[data-doc-remarks-id="' + noticeId + '"]');
         const remarks = remarksBox ? remarksBox.value.trim() : "";
         if (val && !view.docsCollected && !remarks) {
-          showToast("No documents uploaded - enter " + type + " remarks, then tick again.", "error");
+          showToast("No documents uploaded - enter remarks, then tick again.", "error");
           cb.checked = false;
           if (remarksBox) remarksBox.focus();
           return;
         }
-        pk.documentsVerifiedByType = pk.documentsVerifiedByType || {};
-        pk.compensationReceivedByType = pk.compensationReceivedByType || {};
-        const prevEntry = pk.documentsVerifiedByType[type];
-        const prevComp = pk.compensationReceivedByType[type];
-        pk.documentsVerifiedByType[type] = { verified: val, verifiedAt: val ? Date.now() : null, verifiedBy: val ? (STATE.userId || "Public User") : null, remarks: (val && remarks) ? remarks : null };
-        if (!val) pk.compensationReceivedByType[type] = { received: false, receivedAt: null, receivedBy: null };
+        const prev = Object.assign({}, notice);
+        notice.verified = val; notice.verifiedAt = val ? Date.now() : null; notice.verifiedBy = val ? (STATE.userId || "Public User") : null;
+        notice.verifyRemarks = (val && remarks) ? remarks : null;
+        if (!val) { notice.received = false; notice.receivedAt = null; notice.receivedBy = null; }
+        recomputeTypeRollupLocal_(pk, noticeType);
         Router.render(); PKModal.render();
-        showToast(type + (val ? " documents marked verified." : " verification removed."), "success");
-        API.post("setDocumentsVerifiedByType", { phaseKhataId: pkId, noticeType: type, value: val, remarks: remarks })
+        showToast(noticeType + " documents " + (val ? "marked verified." : "verification removed."), "success");
+        API.post("setDocumentsVerifiedByNotice", { phaseKhataId: pkId, noticeId: noticeId, value: val, remarks: remarks })
           .then(function () { DATA.refreshQuietly(); })
           .catch(function (err) {
-            pk.documentsVerifiedByType[type] = prevEntry;
-            pk.compensationReceivedByType[type] = prevComp;
+            Object.assign(notice, prev);
+            recomputeTypeRollupLocal_(pk, noticeType);
             Router.render(); PKModal.render();
             showToast(err.message || "Could not update", "error");
           });
       });
     });
 
-    $all("[data-doc-remarks-type]").forEach(function (box) {
+    $all("[data-doc-remarks-id]").forEach(function (box) {
       if (box.disabled) return;
       box.addEventListener("change", function () {
-        const type = box.getAttribute("data-doc-remarks-type");
+        const noticeId = box.getAttribute("data-doc-remarks-id");
         const pkId = PKModal.currentId;
         const pk = STATE.phaseKhatas[pkId];
-        const entry = (pk.documentsVerifiedByType && pk.documentsVerifiedByType[type]) || {};
-        if (!entry.verified) return;
+        const notice = pk.noticeDocuments && pk.noticeDocuments[noticeId];
+        if (!notice || !notice.verified) return;
         const remarks = box.value.trim();
-        const prevRemarks = entry.remarks;
-        entry.remarks = remarks || null;
-        API.post("setDocumentsVerifiedByType", { phaseKhataId: pkId, noticeType: type, value: true, remarks: remarks })
-          .then(function () { DATA.refreshQuietly(); showToast(type + " remarks saved.", "success"); })
+        const prevRemarks = notice.verifyRemarks;
+        notice.verifyRemarks = remarks || null;
+        recomputeTypeRollupLocal_(pk, notice.noticeType);
+        API.post("setDocumentsVerifiedByNotice", { phaseKhataId: pkId, noticeId: noticeId, value: true, remarks: remarks })
+          .then(function () { DATA.refreshQuietly(); showToast("Remarks saved.", "success"); })
           .catch(function (err) {
-            entry.remarks = prevRemarks;
+            notice.verifyRemarks = prevRemarks;
+            recomputeTypeRollupLocal_(pk, notice.noticeType);
             PKModal.render();
             showToast(err.message || "Could not save remarks", "error");
           });
       });
     });
 
-    $all("[data-comp-received-type]").forEach(function (cb) {
+    $all("[data-comp-received-id]").forEach(function (cb) {
       if (cb.disabled) return;
       cb.addEventListener("change", function () {
         if (!CAN.fullControl()) { cb.checked = !cb.checked; return; }
-        const type = cb.getAttribute("data-comp-received-type");
+        const noticeId = cb.getAttribute("data-comp-received-id");
         const val = cb.checked;
         const pkId = PKModal.currentId;
         const pk = STATE.phaseKhatas[pkId];
-        pk.compensationReceivedByType = pk.compensationReceivedByType || {};
-        const prevEntry = pk.compensationReceivedByType[type];
-        pk.compensationReceivedByType[type] = { received: val, receivedAt: val ? Date.now() : null, receivedBy: val ? (STATE.userId || "Public User") : null };
+        const notice = pk.noticeDocuments && pk.noticeDocuments[noticeId];
+        if (!notice) return;
+        const noticeType = notice.noticeType;
+        const prev = Object.assign({}, notice);
+        notice.received = val; notice.receivedAt = val ? Date.now() : null; notice.receivedBy = val ? (STATE.userId || "Public User") : null;
+        recomputeTypeRollupLocal_(pk, noticeType);
         Router.render(); PKModal.render();
-        showToast(type + (val ? " compensation marked received." : " compensation mark removed."), "success");
-        API.post("setCompensationReceivedByType", { phaseKhataId: pkId, noticeType: type, value: val })
+        showToast(noticeType + " compensation " + (val ? "marked received." : "mark removed."), "success");
+        API.post("setCompensationReceivedByNotice", { phaseKhataId: pkId, noticeId: noticeId, value: val })
           .then(function () { DATA.refreshQuietly(); })
           .catch(function (err) {
-            pk.compensationReceivedByType[type] = prevEntry;
+            Object.assign(notice, prev);
+            recomputeTypeRollupLocal_(pk, noticeType);
             Router.render(); PKModal.render();
             showToast(err.message || "Could not update", "error");
           });
